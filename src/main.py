@@ -161,6 +161,7 @@ class NexusWindow(QMainWindow):
         self.capture_timer = QTimer(self)
         self.capture_timer.timeout.connect(self.check_capture)
         self.capture_timer.start(1000)
+        self.refresh_audio_devices()
 
     def build_dashboard(self):
         page = QWidget()
@@ -331,7 +332,7 @@ class NexusWindow(QMainWindow):
         cl.setContentsMargins(22, 22, 22, 22)
         title = QLabel("Roblox game recording")
         title.setObjectName("heroTitle")
-        info = QLabel("Captures only the Roblox game window—not your full desktop. Roblox must be open with a visible game window. This build records video only; audio is not recorded.")
+        info = QLabel("Captures the visible Roblox game window and can include microphone audio. Choose a Windows microphone below; desktop/game audio is not captured.")
         info.setObjectName("heroCopy")
         info.setWordWrap(True)
         cl.addWidget(title)
@@ -345,6 +346,17 @@ class NexusWindow(QMainWindow):
         self.capture_quality.addItems(["18 - High", "23 - Balanced", "28 - Smaller file"])
         self.capture_quality.setCurrentIndex(1)
         cl.addWidget(self.capture_quality)
+        cl.addWidget(QLabel("Microphone input"))
+        audio_row = QHBoxLayout()
+        self.capture_audio_enabled = QCheckBox("Record microphone")
+        self.capture_audio_enabled.setChecked(False)
+        self.capture_audio_enabled.toggled.connect(self.toggle_capture_audio)
+        audio_row.addWidget(self.capture_audio_enabled)
+        self.capture_audio_device = QComboBox()
+        self.capture_audio_device.setEnabled(False)
+        audio_row.addWidget(self.capture_audio_device, 1)
+        audio_row.addWidget(button("Refresh devices", self.refresh_audio_devices))
+        cl.addLayout(audio_row)
         cl.addWidget(QLabel("Output folder"))
         outrow = QHBoxLayout()
         self.capture_folder = QLineEdit(str(Path.home() / "Videos" / "NexusStrap"))
@@ -940,6 +952,46 @@ class NexusWindow(QMainWindow):
         if path:
             self.capture_folder.setText(path)
 
+    def toggle_capture_audio(self, enabled):
+        self.capture_audio_device.setEnabled(enabled)
+        if enabled and self.capture_audio_device.count() == 0:
+            self.refresh_audio_devices()
+
+    def refresh_audio_devices(self):
+        if os.name != "nt":
+            self.capture_audio_device.clear()
+            self.capture_audio_device.addItem("Microphone capture requires Windows", "")
+            self.capture_audio_device.setEnabled(False)
+            return
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            self.capture_audio_device.clear()
+            self.capture_audio_device.addItem("FFmpeg not found", "")
+            return
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                capture_output=True, text=True, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            diagnostic = (result.stderr or "") + "\\n" + (result.stdout or "")
+            import re
+            names = list(dict.fromkeys(re.findall(r'"([^"]+)"\\s+\\(audio\\)', diagnostic, flags=re.IGNORECASE)))
+            selected = self.capture_audio_device.currentData() if hasattr(self, "capture_audio_device") else ""
+            self.capture_audio_device.blockSignals(True)
+            self.capture_audio_device.clear()
+            for name in names:
+                self.capture_audio_device.addItem(name, name)
+            if not names:
+                self.capture_audio_device.addItem("No microphone detected", "")
+            index = self.capture_audio_device.findData(selected)
+            if index >= 0:
+                self.capture_audio_device.setCurrentIndex(index)
+            self.capture_audio_device.blockSignals(False)
+        except Exception as exc:
+            self.capture_audio_device.clear()
+            self.capture_audio_device.addItem(f"Could not list microphones: {exc}", "")
+
     @staticmethod
     def find_roblox_window_title():
         """Return the title of a visible Roblox window using the Windows API."""
@@ -994,10 +1046,24 @@ class NexusWindow(QMainWindow):
             return
         command = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "gdigrab", "-framerate", fps, "-i", f"title={window_title}",
-            "-an", "-c:v", "mpeg4", "-q:v", quality,
-            str(output),
+            "-thread_queue_size", "512", "-f", "gdigrab", "-framerate", fps,
+            "-i", f"title={window_title}",
         ]
+        record_audio = self.capture_audio_enabled.isChecked()
+        if record_audio:
+            microphone = self.capture_audio_device.currentData()
+            if not microphone:
+                self.show_error("Choose a detected microphone, or turn off Record microphone.")
+                return
+            command.extend([
+                "-thread_queue_size", "512", "-f", "dshow",
+                "-i", f"audio={microphone}",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:a", "aac", "-b:a", "160k",
+            ])
+        else:
+            command.extend(["-an"])
+        command.extend(["-c:v", "mpeg4", "-q:v", quality, str(output)])
         try:
             self.capture_log = (folder / "nexus-capture.log").open("a", encoding="utf-8")
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -1007,7 +1073,7 @@ class NexusWindow(QMainWindow):
             )
             self.record_button.setEnabled(False)
             self.stop_button.setEnabled(True)
-            self.capture_status.setText(f"Recording video only to: {output}")
+            self.capture_status.setText(f"Recording Roblox video + microphone audio to: {output}" if record_audio else f"Recording Roblox video only to: {output}")
         except Exception as exc:
             if self.capture_log:
                 self.capture_log.close()
@@ -1046,7 +1112,7 @@ class NexusWindow(QMainWindow):
         if self.capture_log:
             self.capture_log.close()
             self.capture_log = None
-        if hasattr(self, "capture_status") and "Recording video only" in self.capture_status.text():
+        if hasattr(self, "capture_status") and "Recording " in self.capture_status.text() and " to: " in self.capture_status.text():
             self.capture_status.setText("Recording stopped. Check the output folder for the MP4 file.")
 
     def open_data_folder(self, path):
