@@ -101,6 +101,7 @@ class NexusWindow(QMainWindow):
             ("FastFlag Studio", "Edit and export a JSON settings file."),
             ("Nexus Profiles", "Save and reload your Nexus configuration."),
             ("Nexus Launcher", "Roblox Player, Studio and install status."),
+            ("Nexus Mods", "Import and organize local customization assets."),
         ]
         for index, (name, _) in enumerate(self.page_specs):
             nav = QPushButton(("⌂   " if index == 0 else "✦   ") + name)
@@ -143,6 +144,7 @@ class NexusWindow(QMainWindow):
         self.pages.addWidget(self.build_flags())
         self.pages.addWidget(self.build_profiles())
         self.pages.addWidget(self.build_launcher())
+        self.pages.addWidget(self.build_mods())
         content_layout.addWidget(self.pages, 1)
         outer.addWidget(content, 1)
         self.setCentralWidget(root)
@@ -225,66 +227,24 @@ class NexusWindow(QMainWindow):
         return page
 
     def launch_roblox(self):
-        """Prepare selected JSON-driven settings, then launch Roblox through its app protocol."""
-        pack_path = (self.launcher_pack_combo.currentData() or "") if hasattr(self, "launcher_pack_combo") else ""
-        profile_id = (self.launcher_profile_combo.currentData() or "") if hasattr(self, "launcher_profile_combo") else ""
-        use_flags = bool(hasattr(self, "launcher_use_flags") and self.launcher_use_flags.isChecked())
-        summary = []
-        if use_flags:
-            summary.append("apply the selected FastFlags JSON (Roblox may ignore unsupported flags)")
-        summary.append("apply the selected texture pack with backups" if pack_path else "restore any texture pack managed by Nexus")
-        answer = QMessageBox.warning(
-            self, "Prepare and launch Roblox",
-            "Nexus will prepare this setup, then launch the Roblox app directly:\n\n" +
-            "\n".join(f"• {item}" for item in summary) +
-            "\n\nCustom client-file changes may be incompatible with Roblox updates or its rules. "
-            "Backups do not guarantee that a customization works or that an account is safe. "
-            "Close Roblox before continuing. Continue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
+        """Launch Roblox without applying unsupported client-file modifications."""
         try:
-            player_running = any(
-                (proc.info.get("name") or "").lower() == "robloxplayerbeta.exe"
-                for proc in psutil.process_iter(["name"])
-            )
-            if player_running and (use_flags or pack_path or services.active_texture_pack()):
-                raise ValueError("Roblox Player is still running. Close Roblox completely, then try again so Nexus can safely prepare the selected files.")
-            if use_flags:
-                flags = services.load_profile(profile_id)["client_flags"] if profile_id else services.load_flags()
-                if flags:
-                    services.apply_flags_to_roblox(flags)
-                else:
-                    QMessageBox.information(self, "No FastFlags", "The selected FastFlags configuration is empty, so no settings file was written.")
-            if pack_path:
-                result = services.apply_texture_pack(pack_path)
-                self.dashboard_status.setText(f"Texture pack '{result['name']}' prepared ({result['files']} files). Backup: {result['backup']}")
-            else:
-                services.restore_active_texture_pack()
-
             rules = services.load_launcher_rules()
-            launch_uri = rules["launch_uri"]
-            opened = QDesktopServices.openUrl(QUrl(launch_uri))
+            opened = QDesktopServices.openUrl(QUrl(rules["launch_uri"]))
             if not opened and rules["fallback_to_player_exe"]:
                 player, _ = self._roblox_install_paths()
                 if player:
                     subprocess.Popen([str(player)], cwd=str(player.parent))
                     opened = True
             if not opened:
-                raise ValueError(
-                    "Windows could not open the Roblox app protocol, and no direct Player fallback was available. "
-                    "Install or repair Roblox Player, then try again."
-                )
-            message = "Setup prepared. Launch request sent directly to Roblox (no website opened). If Roblox does not enter an experience, choose one inside the Roblox app."
+                raise ValueError("Windows could not open the Roblox app protocol. Install or repair Roblox Player, then try again.")
+            message = "Launch request sent to Roblox. Nexus did not modify Roblox client files. Choose an experience inside Roblox if needed."
             self.dashboard_status.setText(message)
             if hasattr(self, "launcher_custom_status"):
                 self.launcher_custom_status.setText(message)
             self.refresh_launcher_status()
-            self.refresh_launcher_options()
         except Exception as exc:
-            self.show_error(f"Could not prepare or launch Roblox: {exc}")
+            self.show_error(f"Could not launch Roblox: {exc}")
 
     def build_boost(self):
         page = QWidget()
@@ -510,6 +470,91 @@ class NexusWindow(QMainWindow):
         layout.addWidget(card, 1)
         return page
 
+    def build_mods(self):
+        """Manage user-provided customization assets locally; never patch Roblox client files."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        hero = panel()
+        hero_layout = QVBoxLayout(hero)
+        hero_layout.setContentsMargins(20, 20, 20, 20)
+        heading = QLabel("Nexus Mods Library")
+        heading.setObjectName("heroTitle")
+        info = QLabel(
+            "Import and organize your own cursor images, fonts, and audio files. "
+            "This first implementation stores assets locally; it does not replace Roblox files "
+            "or inject content into a running game."
+        )
+        info.setObjectName("heroCopy")
+        info.setWordWrap(True)
+        hero_layout.addWidget(heading)
+        hero_layout.addWidget(info)
+        actions = QHBoxLayout()
+        actions.addWidget(button("＋ Import asset…", self.import_mod_asset, True))
+        actions.addWidget(button("Open asset folder", self.open_mod_assets_folder))
+        actions.addWidget(button("Refresh", self.refresh_mod_assets))
+        hero_layout.addLayout(actions)
+        layout.addWidget(hero)
+        layout.addWidget(QLabel("LOCAL ASSETS"))
+        self.mod_asset_list = QListWidget()
+        self.mod_asset_list.setMinimumHeight(180)
+        layout.addWidget(self.mod_asset_list, 1)
+        self.mod_asset_status = QLabel(
+            "Supported imports: PNG cursor art, TTF/OTF fonts, and OGG/MP3/WAV audio. "
+            "Importing does not apply these assets to Roblox."
+        )
+        self.mod_asset_status.setObjectName("muted")
+        self.mod_asset_status.setWordWrap(True)
+        layout.addWidget(self.mod_asset_status)
+        self.refresh_mod_assets()
+        return page
+
+    def _mod_assets_dir(self):
+        folder = services.APP_DIR / "mods" / "assets"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def refresh_mod_assets(self):
+        if not hasattr(self, "mod_asset_list"):
+            return
+        self.mod_asset_list.clear()
+        folder = self._mod_assets_dir()
+        for path in sorted(folder.iterdir(), key=lambda item: item.name.lower()):
+            if path.is_file():
+                self.mod_asset_list.addItem(f"{path.name}    •    {path.stat().st_size / 1024:.1f} KB")
+        if self.mod_asset_list.count() == 0:
+            self.mod_asset_list.addItem("No assets imported yet.")
+
+    def import_mod_asset(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import a Nexus customization asset",
+            str(Path.home()),
+            "Supported assets (*.png *.ttf *.otf *.ogg *.mp3 *.wav);;Images (*.png);;Fonts (*.ttf *.otf);;Audio (*.ogg *.mp3 *.wav)"
+        )
+        if not path:
+            return
+        source = Path(path)
+        if source.suffix.lower() not in {".png", ".ttf", ".otf", ".ogg", ".mp3", ".wav"}:
+            self.show_error("This file type is not supported by the Nexus Mods Library.")
+            return
+        try:
+            destination = self._mod_assets_dir() / source.name
+            if destination.exists():
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                destination = destination.with_name(f"{destination.stem}_{stamp}{destination.suffix}")
+            shutil.copy2(source, destination)
+            self.refresh_mod_assets()
+            self.mod_asset_status.setText(
+                f"Imported {destination.name}. It is stored locally and has not been applied to Roblox."
+            )
+        except Exception as exc:
+            self.show_error(f"Could not import this asset: {exc}")
+
+    def open_mod_assets_folder(self):
+        self.open_data_folder(self._mod_assets_dir())
+
     def build_launcher(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -629,6 +674,8 @@ class NexusWindow(QMainWindow):
             self.refresh_profiles()
         if index == 7:
             self.refresh_launcher_status()
+        if index == 8:
+            self.refresh_mod_assets()
 
     def refresh_stats(self):
         try:
