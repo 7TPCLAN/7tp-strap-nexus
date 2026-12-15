@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 import psutil
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, QObject, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
@@ -19,6 +19,69 @@ from PySide6.QtWidgets import (
 import nexus_services as services
 
 APP_NAME = "7TP Nexus Strap"
+
+try:
+    from pynput import keyboard
+except Exception:
+    keyboard = None
+
+
+class HotkeyBridge(QObject):
+    right_shift = Signal()
+
+
+class CompanionOverlay(QWidget):
+    """Separate desktop overlay; it does not inject into or modify Roblox."""
+    def __init__(self, open_main):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setFixedWidth(330)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+        top = QHBoxLayout()
+        brand = QLabel("NEXUS  /  COMPANION")
+        brand.setStyleSheet("color:#B69AFF;font-size:10px;font-weight:900;letter-spacing:1px;")
+        top.addWidget(brand)
+        top.addStretch()
+        close = QPushButton("×")
+        close.setFixedSize(28, 28)
+        close.clicked.connect(self.hide)
+        top.addWidget(close)
+        root.addLayout(top)
+        title = QLabel("Your game. Your setup.")
+        title.setStyleSheet("font-size:19px;font-weight:800;color:white;")
+        root.addWidget(title)
+        copy = QLabel("Quick access while Roblox is open. This is a separate desktop companion, not an injected Roblox menu.")
+        copy.setWordWrap(True)
+        copy.setStyleSheet("color:#B9B1CC;font-size:11px;")
+        root.addWidget(copy)
+        self.game_status = QLabel("Checking Roblox…")
+        self.game_status.setStyleSheet("color:#D7C9FF;background:#211A35;border:1px solid #47346D;border-radius:8px;padding:9px;font-weight:700;")
+        root.addWidget(self.game_status)
+        launch = QPushButton("OPEN NEXUS STRAP")
+        launch.setStyleSheet("color:white;background:#7046CB;border:1px solid #986FFF;border-radius:8px;padding:10px;font-weight:900;")
+        launch.clicked.connect(open_main)
+        root.addWidget(launch)
+        hint = QLabel("RIGHT SHIFT  •  TOGGLE PANEL")
+        hint.setStyleSheet("color:#82789C;font-size:9px;font-weight:800;letter-spacing:1px;")
+        root.addWidget(hint)
+        self.setStyleSheet("QWidget {background:#11101D;color:#F5F1FF;border:1px solid #7650C9;border-radius:14px;} QPushButton {background:#242035;color:#D8CCF7;border:0;border-radius:7px;padding:6px;}")
+
+    def refresh_game_status(self):
+        running = any((p.info.get("name") or "").lower() in {"robloxplayerbeta.exe", "robloxplayer.exe"} for p in psutil.process_iter(["name"]))
+        self.game_status.setText("ROBLOX RUNNING" if running else "ROBLOX NOT DETECTED")
+
+    def toggle(self):
+        if self.isVisible():
+            self.hide()
+            return
+        self.refresh_game_status()
+        screen = QApplication.primaryScreen()
+        if screen:
+            area = screen.availableGeometry()
+            self.move(area.right() - self.width() - 24, area.top() + 70)
+        self.show()
+        self.raise_()
 
 
 def resource_path(relative_path):
@@ -149,6 +212,18 @@ class NexusWindow(QMainWindow):
         outer.addWidget(content, 1)
         self.setCentralWidget(root)
         self.setStyleSheet(self.stylesheet())
+
+        self.companion_overlay = CompanionOverlay(self.show_from_overlay)
+        self.hotkey_bridge = HotkeyBridge()
+        self.hotkey_bridge.right_shift.connect(self.companion_overlay.toggle)
+        self.hotkey_listener = None
+        self._right_shift_held = False
+        if keyboard is not None and os.name == "nt":
+            self.hotkey_listener = keyboard.Listener(
+                on_press=self._global_key_press,
+                on_release=self._global_key_release,
+            )
+            self.hotkey_listener.start()
         self.open_page(0)
 
         self.stats_timer = QTimer(self)
@@ -164,6 +239,20 @@ class NexusWindow(QMainWindow):
         self.capture_timer.timeout.connect(self.check_capture)
         self.capture_timer.start(1000)
         self.refresh_audio_devices()
+
+    def _global_key_press(self, key):
+        if keyboard is not None and key == keyboard.Key.shift_r and not self._right_shift_held:
+            self._right_shift_held = True
+            self.hotkey_bridge.right_shift.emit()
+
+    def _global_key_release(self, key):
+        if keyboard is not None and key == keyboard.Key.shift_r:
+            self._right_shift_held = False
+
+    def show_from_overlay(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def build_dashboard(self):
         page = QWidget()
@@ -1189,13 +1278,16 @@ class NexusWindow(QMainWindow):
     def closeEvent(self, event):
         if self.capture_process and self.capture_process.poll() is None:
             self.stop_capture()
+        if self.hotkey_listener is not None:
+            self.hotkey_listener.stop()
+        self.companion_overlay.close()
         event.accept()
 
     @staticmethod
     def stylesheet():
         return """
-        QWidget { background: #0B0B14; color: #F2F0FF; font-family: "Segoe UI", Arial; font-size: 13px; }
-        QFrame#sidebar { background: #10101D; border-right: 1px solid #29243D; }
+        QWidget { background: #0A0912; color: #F4F0FF; font-family: "Segoe UI", Arial; font-size: 13px; }
+        QFrame#sidebar { background: #100D1D; border-right: 1px solid #30234D; }
         QLabel#logo { color: #A78BFA; font-size: 38px; font-weight: 900; letter-spacing: 2px; }
         QLabel#brand { color: #FFFFFF; font-size: 15px; font-weight: 800; letter-spacing: 1px; }
         QLabel#tagline { color: #9B91B8; font-size: 9px; font-weight: 800; letter-spacing: 1px; }
@@ -1206,8 +1298,8 @@ class NexusWindow(QMainWindow):
         QLabel#pageTitle { color: white; font-size: 25px; font-weight: 800; }
         QLabel#muted { color: #9892AC; font-size: 12px; }
         QLabel#status { color: #C4B5FD; background: #201936; border: 1px solid #48346B; border-radius: 10px; padding: 8px 10px; font-size: 10px; font-weight: 800; }
-        QFrame#hero { background: #1A1530; border: 1px solid #40305F; border-radius: 15px; }
-        QFrame#card { background: #12121F; border: 1px solid #29263D; border-radius: 13px; }
+        QFrame#hero { background: #1B1430; border: 1px solid #65469A; border-radius: 17px; }
+        QFrame#card { background: #141220; border: 1px solid #302A45; border-radius: 15px; }
         QLabel#eyebrow { color: #A78BFA; font-size: 10px; font-weight: 800; letter-spacing: 1px; }
         QLabel#heroTitle { color: white; font-size: 24px; font-weight: 800; }
         QLabel#heroCopy { color: #B7B0CC; font-size: 13px; }
@@ -1215,9 +1307,9 @@ class NexusWindow(QMainWindow):
         QLabel#cardTitle { color: #F7F5FF; font-size: 15px; font-weight: 750; }
         QLineEdit, QComboBox, QPlainTextEdit, QListWidget { background: #0E0D18; border: 1px solid #302A45; border-radius: 7px; padding: 8px; selection-background-color: #493276; }
         QPlainTextEdit { font-family: Consolas, monospace; }
-        QPushButton#actionButton { color: #C4B5FD; background: #211936; border: 1px solid #40305F; border-radius: 7px; padding: 9px 11px; font-weight: 700; }
+        QPushButton#actionButton { color: #C4B5FD; background: #211936; border: 1px solid #40305F; border-radius: 9px; padding: 10px 13px; font-weight: 750; }
         QPushButton#actionButton:hover { background: #30234D; }
-        QPushButton#primaryButton { color: #FFFFFF; background: #6D45C7; border: 1px solid #8B5CF6; border-radius: 7px; padding: 9px 11px; font-weight: 800; }
+        QPushButton#primaryButton { color: #FFFFFF; background: #6D45C7; border: 1px solid #8B5CF6; border-radius: 9px; padding: 11px 14px; font-weight: 850; }
         QPushButton#primaryButton:hover { background: #8057DE; }
         QPushButton:disabled { color: #77718E; background: #181622; border-color: #29243D; }
         QProgressBar { background: #0E0D18; color: #F2F0FF; border: 1px solid #302A45; border-radius: 6px; text-align: center; min-height: 18px; }
